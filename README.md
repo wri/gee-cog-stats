@@ -23,23 +23,26 @@ If you have created a COG back GEE asset, and requested statistics, this project
 
 ## Usage
 
-Run the download script from the repository root with your publisher ID:
+Run the download script from the repository root with one or more publisher IDs:
 
 ```sh
-uv run download.py <publisher_id>
+uv run download.py <publisher_id> [<publisher_id> ...]
 ```
 
 For example:
 
 ```sh
 uv run download.py landandcarbon
+uv run download.py landandcarbon global-pasture-watch
 ```
 
 Because `download.py` includes a uv shebang, you can also run it directly:
 
 ```sh
-./download.py <publisher_id>
+./download.py <publisher_id> [<publisher_id> ...]
 ```
+
+Each publisher is processed in turn. If one publisher fails, the remaining publishers are still processed and the script exits non-zero at the end.
 
 The script will:
 
@@ -58,10 +61,11 @@ The script rebuilds the combined CSV from the current GCS index on each run, so 
 
 ## Pushing to BigQuery
 
-Pass `--bigquery PROJECT.DATASET.TABLE` to load the combined CSV into a BigQuery table after processing. The dataset and table are created automatically if they do not already exist. Re-running overwrites the table with the latest data.
+Pass `--bigquery PROJECT.DATASET.TABLE` to load the combined CSV into a BigQuery table after processing. The dataset and table are created automatically if they do not already exist. Every row is stamped with its `publisher_id`, and rows are merged on `(publisher_id, Start, End, Dataset)` — so multiple publishers can share one table and re-running only updates that publisher's rows.
 
 ```sh
 uv run download.py landandcarbon --bigquery landandcarbon.gee_cog_stats.30_day_active_users
+uv run download.py landandcarbon global-pasture-watch --bigquery landandcarbon.gee_cog_stats.test_30_day_active_users
 ```
 
 The BigQuery client uses your active `gcloud` credentials, so no additional authentication is required beyond the login step.
@@ -81,7 +85,9 @@ Incremental mode uses two metadata tables next to the target table:
 - `<table>__index_state` stores the last seen GCS generation for `index.txt`.
 - `<table>__processed_files` tracks source files that have already been loaded.
 
-If the index generation has not changed, the script exits without downloading or parsing the index. On the first incremental run, the script rebuilds the target table once from the full index and records all indexed files as processed. Later runs load only newly indexed files and merge rows by `Start`, `End`, and `Dataset`.
+The metadata tables are keyed by `publisher_id`, so a single table tracks state independently for every publisher.
+
+If the index generation has not changed, the script exits without downloading or parsing the index. On the first incremental run for a publisher, the script loads the full index and records all indexed files as processed (merging into the target rather than overwriting it, so other publishers' rows are preserved). Later runs load only newly indexed files and merge rows by `(publisher_id, Start, End, Dataset)`.
 
 ## Running on a schedule
 
@@ -89,16 +95,16 @@ If the index generation has not changed, the script exits without downloading or
 
 ```sh
 GCP_PROJECT=<your-gcp-project> \
-PUBLISHER_ID=<publisher-id> \
+PUBLISHERS="<publisher-id> [<publisher-id> ...]" \
 BIGQUERY_TABLE=<your-gcp-project>.<dataset>.<table> \
 ./deploy-cloudrun.sh
 ```
 
-For example, to deploy for Land & Carbon:
+A single Cloud Run Job ingests every listed publisher into `BIGQUERY_TABLE` on each run. `PUBLISHERS` accepts a space- or comma-separated list (and `PUBLISHER_ID` is still accepted for a single publisher). For example, to deploy for Land & Carbon and Global Pasture Watch:
 
 ```sh
 GCP_PROJECT=landandcarbon \
-PUBLISHER_ID=landandcarbon \
+PUBLISHERS="landandcarbon global-pasture-watch" \
 BIGQUERY_TABLE=landandcarbon.gee_cog_stats.30_day_active_users \
 ./deploy-cloudrun.sh
 ```
@@ -109,7 +115,7 @@ The script creates all required GCP resources (Artifact Registry repo, service a
 gcloud run jobs execute gee-cog-stats --region us-central1 --project landandcarbon
 ```
 
-Set `REGION` or `SCHEDULE` environment variables to override the defaults (`us-central1` and `0 6 * * *`). Run the deploy script once per publisher to set up independent jobs for each.
+Set `REGION` or `SCHEDULE` environment variables to override the defaults (`us-central1` and `0 6 * * *`). Re-running the deploy script with a different `PUBLISHERS` list updates the same job in place — add or remove publishers there rather than creating separate jobs.
 
 
 ## Cost monitoring
