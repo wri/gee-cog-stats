@@ -20,8 +20,13 @@ import uuid
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Download GEE COG stats for a publisher')
-    parser.add_argument('publisher_id', help='Publisher ID (e.g. wri)')
+    parser = argparse.ArgumentParser(description='Download GEE COG stats for one or more publishers')
+    parser.add_argument(
+        'publisher_ids',
+        nargs='+',
+        metavar='PUBLISHER_ID',
+        help='One or more publisher IDs (e.g. landandcarbon global-pasture-watch)',
+    )
     parser.add_argument(
         '--bigquery',
         metavar='PROJECT.DATASET.TABLE',
@@ -255,38 +260,22 @@ def _label_dataset(client, dataset_ref):
     client.update_dataset(dataset, ['labels'])
 
 
-def load_combined_to_bigquery(client, combined_filepath, table_ref):
+def ensure_dataset(client, refs):
     from google.cloud import bigquery
 
-    project_id, dataset_id, target_table_id = parse_table_ref(table_ref)
-
-    dataset = bigquery.Dataset(f'{project_id}.{dataset_id}')
+    dataset = bigquery.Dataset(f'{refs["project_id"]}.{refs["dataset_id"]}')
     client.create_dataset(dataset, exists_ok=True)
-    _label_dataset(client, f'{project_id}.{dataset_id}')
-
-    table_full_ref = table_id(project_id, dataset_id, target_table_id)
-    job_config = bigquery.LoadJobConfig(
-        source_format=bigquery.SourceFormat.CSV,
-        skip_leading_rows=1,
-        autodetect=True,
-        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
-        labels={'app': 'gee-cog-stats'},
-    )
-
-    with open(combined_filepath, 'rb') as f:
-        load_job = client.load_table_from_file(f, table_full_ref, job_config=job_config)
-
-    load_job.result()
-    table = client.get_table(table_full_ref)
-    print(f'Loaded {table.num_rows} rows into {table_full_ref}')
+    _label_dataset(client, f'{refs["project_id"]}.{refs["dataset_id"]}')
 
 
-def push_to_bigquery(combined_filepath, table_ref):
+def push_to_bigquery(combined_filepath, table_ref, publisher_id):
     from google.cloud import bigquery
 
     project_id, _, _ = parse_table_ref(table_ref)
     client = bigquery.Client(project=project_id)
-    load_combined_to_bigquery(client, combined_filepath, table_ref)
+    refs = metadata_table_refs(table_ref)
+    ensure_dataset(client, refs)
+    merge_csv_into_target(client, refs, combined_filepath, publisher_id)
 
 
 def metadata_table_refs(table_ref):
@@ -307,9 +296,7 @@ def ensure_incremental_tables(client, table_ref):
     from google.cloud import bigquery
 
     refs = metadata_table_refs(table_ref)
-    dataset = bigquery.Dataset(f'{refs["project_id"]}.{refs["dataset_id"]}')
-    client.create_dataset(dataset, exists_ok=True)
-    _label_dataset(client, f'{refs["project_id"]}.{refs["dataset_id"]}')
+    ensure_dataset(client, refs)
 
     index_state = bigquery.Table(
         refs["index_state"],
@@ -534,17 +521,23 @@ def mark_file_status(client, refs, publisher_id, source_uri, status, row_count=N
     )
 
 
-def load_staging_table(client, refs, source_path, staging_table_id):
+def load_staging_table(client, refs, source_path, staging_table_id, schema=None):
     from google.cloud import bigquery
 
     destination = table_id(refs["project_id"], refs["dataset_id"], staging_table_id)
     job_config = bigquery.LoadJobConfig(
         source_format=bigquery.SourceFormat.CSV,
         skip_leading_rows=1,
-        autodetect=True,
         write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
         labels={'app': 'gee-cog-stats'},
     )
+    if schema is not None:
+        # Load with the target's existing column types so a column never changes type
+        # between publishers or over time. (Autodetect can infer different types from
+        # different files for the same column, which breaks the MERGE into a shared table.)
+        job_config.schema = schema
+    else:
+        job_config.autodetect = True
     with open(source_path, 'rb') as f:
         load_job = client.load_table_from_file(f, destination, job_config=job_config)
     load_job.result()
@@ -552,12 +545,17 @@ def load_staging_table(client, refs, source_path, staging_table_id):
 
 
 def build_merge_query(refs, staging_table_id, columns):
-    key_columns = ['Start', 'End', 'Dataset']
-    missing_keys = [column for column in key_columns if column not in columns]
+    fact_key_columns = ['Start', 'End', 'Dataset']
+    missing_keys = [column for column in fact_key_columns if column not in columns]
     if missing_keys:
         raise RuntimeError(f'Staging table is missing required key column(s): {", ".join(missing_keys)}')
 
-    update_columns = [column for column in columns if column not in key_columns]
+    # publisher_id is stamped on every row (via @publisher_id) and is part of the
+    # composite key so rows from different publishers never collide in the shared table.
+    key_columns = ['publisher_id'] + fact_key_columns
+    insert_all = ['publisher_id'] + columns
+    update_columns = [column for column in columns if column not in fact_key_columns]
+
     merge_clauses = []
     if update_columns:
         assignments = ', '.join(
@@ -565,8 +563,8 @@ def build_merge_query(refs, staging_table_id, columns):
         )
         merge_clauses.append(f'WHEN MATCHED THEN UPDATE SET {assignments}')
 
-    insert_columns = ', '.join(quoted_field(column) for column in columns)
-    insert_values = ', '.join(f'S.{quoted_field(column)}' for column in columns)
+    insert_columns = ', '.join(quoted_field(column) for column in insert_all)
+    insert_values = ', '.join(f'S.{quoted_field(column)}' for column in insert_all)
     merge_clauses.append(
         f'WHEN NOT MATCHED THEN INSERT ({insert_columns}) VALUES ({insert_values})'
     )
@@ -574,19 +572,92 @@ def build_merge_query(refs, staging_table_id, columns):
     join_condition = ' AND '.join(
         f'T.{quoted_field(column)} = S.{quoted_field(column)}' for column in key_columns
     )
+    staging_with_publisher = (
+        f'(SELECT @publisher_id AS publisher_id, src.* '
+        f'FROM {quoted_table(refs["project_id"], refs["dataset_id"], staging_table_id)} src)'
+    )
     return f'''
     MERGE {quoted_table(refs["project_id"], refs["dataset_id"], refs["target_table_id"])} T
-    USING {quoted_table(refs["project_id"], refs["dataset_id"], staging_table_id)} S
+    USING {staging_with_publisher} S
     ON {join_condition}
     {' '.join(merge_clauses)}
     '''
 
 
-def merge_staging_table(client, refs, staging_table_id):
-    staging = client.get_table(table_id(refs["project_id"], refs["dataset_id"], staging_table_id))
-    columns = [field.name for field in staging.schema]
+def get_target_table(client, refs):
+    from google.api_core import exceptions
+
+    try:
+        return client.get_table(refs["target"])
+    except exceptions.NotFound:
+        return None
+
+
+def create_target_from_staging(client, refs, staging_table_id):
+    target = quoted_table(refs["project_id"], refs["dataset_id"], refs["target_table_id"])
+    staging = quoted_table(refs["project_id"], refs["dataset_id"], staging_table_id)
+    # First time only: take the autodetected staging schema and append publisher_id.
+    run_query(
+        client,
+        f'CREATE TABLE IF NOT EXISTS {target} AS '
+        f'SELECT *, CAST(NULL AS STRING) AS publisher_id FROM {staging} WHERE 1 = 0',
+    )
+
+
+def ensure_publisher_id_column(client, refs):
+    target = quoted_table(refs["project_id"], refs["dataset_id"], refs["target_table_id"])
+    run_query(client, f'ALTER TABLE {target} ADD COLUMN IF NOT EXISTS publisher_id STRING')
+
+
+def read_csv_columns(csv_path):
+    with open(csv_path) as f:
+        header = f.readline().strip()
+    return header.split(',') if header else []
+
+
+def staging_schema_for(target_schema, csv_columns):
+    # Order the target's fact columns to match the CSV's physical column order, so the
+    # positional CSV load lands each value in the right column. Raises if the CSV has a
+    # column the shared target doesn't know about.
+    by_name = {field.name: field for field in target_schema if field.name != 'publisher_id'}
+    schema = []
+    for name in csv_columns:
+        field = by_name.get(name)
+        if field is None:
+            raise RuntimeError(
+                f'Source column "{name}" is not in the target table; a shared table '
+                f'requires every publisher to use the same columns'
+            )
+        schema.append(field)
+    return schema
+
+
+def merge_staging_table(client, refs, staging_table_id, columns, publisher_id):
     query = build_merge_query(refs, staging_table_id, columns)
-    run_query(client, query)
+    run_query(client, query, [scalar_param('publisher_id', 'STRING', publisher_id)])
+
+
+def merge_csv_into_target(client, refs, csv_path, publisher_id):
+    # If the target already exists, load staging with its schema (fixed types). Only a
+    # brand-new target falls back to autodetect, and only then do we run table DDL, so
+    # steady-state ingestion of N files no longer issues per-file CREATE/ALTER jobs.
+    target = get_target_table(client, refs)
+    schema = None
+    if target is not None:
+        schema = staging_schema_for(target.schema, read_csv_columns(csv_path))
+
+    staging_table_id = f'{refs["target_table_id"]}__staging_{int(time.time())}_{uuid.uuid4().hex[:8]}'
+    try:
+        staging = load_staging_table(client, refs, csv_path, staging_table_id, schema=schema)
+        if target is None:
+            create_target_from_staging(client, refs, staging_table_id)
+        elif not any(field.name == 'publisher_id' for field in target.schema):
+            ensure_publisher_id_column(client, refs)
+
+        columns = [field.name for field in staging.schema]
+        merge_staging_table(client, refs, staging_table_id, columns, publisher_id)
+    finally:
+        drop_table(client, table_id(refs["project_id"], refs["dataset_id"], staging_table_id))
 
 
 def drop_table(client, table_ref):
@@ -599,28 +670,25 @@ def drop_table(client, table_ref):
 
 
 def ingest_source_file(client, refs, storage_client, publisher_id, source_uri):
-    staging_table_id = f'{refs["target_table_id"]}__staging_{int(time.time())}_{uuid.uuid4().hex[:8]}'
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile('w', suffix='.csv', delete=False) as tmp:
             tmp_path = tmp.name
 
         row_count = transform_source_file(storage_client, source_uri, tmp_path)
-        load_staging_table(client, refs, tmp_path, staging_table_id)
-        merge_staging_table(client, refs, staging_table_id)
+        merge_csv_into_target(client, refs, tmp_path, publisher_id)
         mark_file_status(client, refs, publisher_id, source_uri, 'processed', row_count=row_count)
         print(f'Ingested {source_uri} ({row_count} row(s))')
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
-        drop_table(client, table_id(refs["project_id"], refs["dataset_id"], staging_table_id))
 
 
-def bootstrap_incremental(client, refs, publisher_id, storage_client, source_uris, combined_filepath, table_ref):
+def bootstrap_incremental(client, refs, publisher_id, storage_client, source_uris, combined_filepath):
     print('No processed-file state found; bootstrapping target table from full index')
     combine_files(source_uris, storage_client, combined_filepath)
     sort_file(combined_filepath)
-    load_combined_to_bigquery(client, combined_filepath, table_ref)
+    merge_csv_into_target(client, refs, combined_filepath, publisher_id)
     mark_files_processed(client, refs, publisher_id, [uri for uri in source_uris if is_stats_uri(uri)])
 
 
@@ -643,7 +711,7 @@ def run_incremental(publisher_id, storage_client, table_ref, combined_filepath):
 
     source_uris = download_index(publisher_id, storage_client)
     if processed_count == 0:
-        bootstrap_incremental(client, refs, publisher_id, storage_client, source_uris, combined_filepath, table_ref)
+        bootstrap_incremental(client, refs, publisher_id, storage_client, source_uris, combined_filepath)
         update_index_state(client, refs, publisher_id, metadata)
         return
 
@@ -676,9 +744,29 @@ def run_incremental(publisher_id, storage_client, table_ref, combined_filepath):
     update_index_state(client, refs, publisher_id, metadata)
 
 
+def process_publisher(publisher_id, gcs_client, args):
+    combined_filepath = f'./data/{publisher_id}-combined.csv'
+
+    if args.incremental:
+        with timer('Running incremental BigQuery ingestion'):
+            run_incremental(publisher_id, gcs_client, args.bigquery, combined_filepath)
+    else:
+        with timer('Loading source index'):
+            source_uris = download_index(publisher_id, gcs_client)
+
+        with timer('Combining source files'):
+            combine_files(source_uris, gcs_client, combined_filepath)
+
+        with timer('Sorting combined CSV'):
+            sort_file(combined_filepath)
+
+        if args.bigquery:
+            with timer('Loading BigQuery table'):
+                push_to_bigquery(combined_filepath, args.bigquery, publisher_id)
+
+
 if __name__ == '__main__':
     args = parse_args()
-    combined_filepath = f'./data/{args.publisher_id}-combined.csv'
 
     if args.incremental and not args.bigquery:
         print('--incremental requires --bigquery PROJECT.DATASET.TABLE')
@@ -694,19 +782,17 @@ if __name__ == '__main__':
         with timer('Creating GCS client'):
             gcs_client = gcs.Client()
 
-        if args.incremental:
-            with timer('Running incremental BigQuery ingestion'):
-                run_incremental(args.publisher_id, gcs_client, args.bigquery, combined_filepath)
-        else:
-            with timer('Loading source index'):
-                source_uris = download_index(args.publisher_id, gcs_client)
+        failures = []
+        for publisher_id in args.publisher_ids:
+            with timer(f'Processing publisher {publisher_id}'):
+                try:
+                    process_publisher(publisher_id, gcs_client, args)
+                except Exception as e:
+                    failures.append(f'{publisher_id}: {e}')
+                    print(f'Failed to process publisher {publisher_id}: {e}')
 
-            with timer('Combining source files'):
-                combine_files(source_uris, gcs_client, combined_filepath)
-
-            with timer('Sorting combined CSV'):
-                sort_file(combined_filepath)
-
-            if args.bigquery:
-                with timer('Loading BigQuery table'):
-                    push_to_bigquery(combined_filepath, args.bigquery)
+        if failures:
+            print(f'{len(failures)} publisher(s) failed:')
+            for failure in failures:
+                print(f'  - {failure}')
+            sys.exit(1)

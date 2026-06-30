@@ -6,6 +6,11 @@ import unittest
 import download
 
 
+class FakeField:
+    def __init__(self, name):
+        self.name = name
+
+
 class FakeBlob:
     def __init__(self, text):
         self.text = text
@@ -75,11 +80,14 @@ class DownloadTest(unittest.TestCase):
         )
 
         self.assertIn('MERGE `proj.dataset.facts` T', query)
-        self.assertIn('USING `proj.dataset.facts__staging` S', query)
+        self.assertIn('SELECT @publisher_id AS publisher_id, src.*', query)
+        self.assertIn('FROM `proj.dataset.facts__staging` src', query)
+        self.assertIn('T.`publisher_id` = S.`publisher_id`', query)
         self.assertIn('T.`Start` = S.`Start`', query)
         self.assertIn('T.`End` = S.`End`', query)
         self.assertIn('T.`Dataset` = S.`Dataset`', query)
         self.assertIn('`_30_day_active_users` = S.`_30_day_active_users`', query)
+        self.assertIn('INSERT (`publisher_id`, `Start`, `End`, `Dataset`, `_30_day_active_users`)', query)
 
     def test_build_merge_query_requires_fact_key(self):
         refs = {
@@ -90,6 +98,37 @@ class DownloadTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, 'Dataset'):
             download.build_merge_query(refs, 'facts__staging', ['Start', 'End'])
+
+    def test_read_csv_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv = pathlib.Path(tmp) / 'c.csv'
+            csv.write_text('Start,End,Dataset,_30_day_active_users\n2024-01-01,2024-01-31,x,2\n')
+            self.assertEqual(
+                download.read_csv_columns(str(csv)),
+                ['Start', 'End', 'Dataset', '_30_day_active_users'],
+            )
+
+    def test_staging_schema_for_orders_to_csv_and_drops_publisher_id(self):
+        target_schema = [
+            FakeField('Start'),
+            FakeField('End'),
+            FakeField('Dataset'),
+            FakeField('_30_day_active_users'),
+            FakeField('publisher_id'),
+        ]
+        # CSV order differs from target order; publisher_id is never in the CSV.
+        schema = download.staging_schema_for(
+            target_schema, ['Dataset', 'Start', 'End', '_30_day_active_users']
+        )
+        self.assertEqual(
+            [field.name for field in schema],
+            ['Dataset', 'Start', 'End', '_30_day_active_users'],
+        )
+
+    def test_staging_schema_for_rejects_unknown_column(self):
+        target_schema = [FakeField('Start'), FakeField('End'), FakeField('Dataset')]
+        with self.assertRaisesRegex(RuntimeError, 'surprise'):
+            download.staging_schema_for(target_schema, ['Start', 'End', 'surprise'])
 
 
 if __name__ == '__main__':

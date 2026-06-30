@@ -4,7 +4,10 @@
 #
 # Required env vars (or edit defaults below):
 #   GCP_PROJECT      – your GCP project ID
-#   PUBLISHER_ID     – publisher to download (required, e.g. landandcarbon)
+#   PUBLISHERS       – publisher(s) to download, space- or comma-separated
+#                      (e.g. "landandcarbon global-pasture-watch"). A single job
+#                      ingests every listed publisher into BIGQUERY_TABLE.
+#                      (PUBLISHER_ID is still accepted for a single publisher.)
 #   BIGQUERY_TABLE   – BigQuery target table, PROJECT.DATASET.TABLE
 #   EXTRA_LABELS     – optional extra labels, KEY=VALUE,...
 #   REGION           – Cloud Run region (default: us-central1)
@@ -13,7 +16,11 @@
 set -euo pipefail
 
 PROJECT_ID="${GCP_PROJECT:?Set GCP_PROJECT to your project ID}"
-PUBLISHER_ID="${PUBLISHER_ID:?Set PUBLISHER_ID to the publisher to download (e.g. landandcarbon)}"
+PUBLISHERS="${PUBLISHERS:-${PUBLISHER_ID:-}}"
+if [ -z "$PUBLISHERS" ]; then
+  echo "Set PUBLISHERS to a space- or comma-separated list of publishers (e.g. 'landandcarbon global-pasture-watch')" >&2
+  exit 1
+fi
 BIGQUERY_TABLE="${BIGQUERY_TABLE:?Set BIGQUERY_TABLE to PROJECT.DATASET.TABLE}"
 REGION="${REGION:-us-central1}"
 SCHEDULE="${SCHEDULE:-0 6 * * *}"
@@ -21,7 +28,12 @@ SA_NAME="gee-stats-runner"
 JOB_NAME="gee-cog-stats"
 IMAGE="$REGION-docker.pkg.dev/$PROJECT_ID/gee-cog-stats/downloader"
 SCHEDULER_JOB="$JOB_NAME-daily"
-BASE_LABELS="app=$JOB_NAME,publisher=$PUBLISHER_ID,managed_by=deploy-cloudrun"
+
+# Normalize the publisher list (commas or whitespace) into one comma-separated string.
+read -ra PUBLISHER_LIST <<< "${PUBLISHERS//,/ }"
+PUBLISHERS_CSV="$(IFS=,; echo "${PUBLISHER_LIST[*]}")"
+
+BASE_LABELS="app=$JOB_NAME,managed_by=deploy-cloudrun"
 RESOURCE_LABELS="$BASE_LABELS"
 if [ -n "${EXTRA_LABELS:-}" ]; then
   RESOURCE_LABELS="$RESOURCE_LABELS,$EXTRA_LABELS"
@@ -43,15 +55,16 @@ validate_labels() {
 
 validate_labels "$RESOURCE_LABELS"
 
-# Build job args list
-JOB_ARGS="$PUBLISHER_ID,--no-auth,--incremental,--bigquery,$BIGQUERY_TABLE"
+# Build job args list. Publishers are passed as leading positional args (gcloud
+# splits --args on commas), followed by the flags download.py expects.
+JOB_ARGS="$PUBLISHERS_CSV,--no-auth,--incremental,--bigquery,$BIGQUERY_TABLE"
 
-echo "==> Project:   $PROJECT_ID"
-echo "==> Region:    $REGION"
-echo "==> Publisher: $PUBLISHER_ID"
-echo "==> Schedule:  $SCHEDULE"
-echo "==> BigQuery:  $BIGQUERY_TABLE"
-echo "==> Labels:    $RESOURCE_LABELS"
+echo "==> Project:    $PROJECT_ID"
+echo "==> Region:     $REGION"
+echo "==> Publishers: $PUBLISHERS_CSV"
+echo "==> Schedule:   $SCHEDULE"
+echo "==> BigQuery:   $BIGQUERY_TABLE"
+echo "==> Labels:     $RESOURCE_LABELS"
 echo ""
 
 # --- 1. Artifact Registry repo ---
